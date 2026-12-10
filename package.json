@@ -1,6 +1,6 @@
 {
   "name": "@echorelay/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight TypeScript/JavaScript client for the EchoRelay data path.",
   "license": "MIT",
   "type": "module",

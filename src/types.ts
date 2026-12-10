@@ -2,19 +2,13 @@
 export type JsonBody = Record<string, unknown> | unknown[] | string | number | boolean | null;
 
 export interface EchoRelayConfig {
-  /** The bearer minted for one project's inbound keys (a live- or test-mode key — see `testMode`). */
+  /** The bearer minted for one project's inbound keys (a live- or test-mode key — the key itself selects the pool). */
   apiKey: string;
   /**
    * Your project's data-path origin, e.g. `https://{project}.echorelay.cloud`.
    * There is no default: it is per-project and must be supplied.
    */
   baseUrl: string;
-  /**
-   * Documents which pool `apiKey` draws from; the relay itself decides
-   * live vs. test purely from the key you pass, never from a request flag,
-   * so this has no effect on the wire — see the README's "Test mode" note.
-   */
-  testMode?: boolean;
   /** Overrides the global `fetch`, e.g. for a polyfill or a test double. */
   fetch?: typeof fetch;
 }
@@ -41,4 +35,24 @@ export interface SyncResult {
   status: number;
   headers: Record<string, string>;
   body: unknown;
+}
+
+/** A target the relay declined to deliver to, with the relay's own reason. */
+export interface RefusedTarget {
+  name: string;
+  reason: string;
+}
+
+/**
+ * What `send` resolved with. `requestId` and `targets` are set when the relay
+ * queued the request, and null when the endpoint answered synchronously — a
+ * 2xx that carried no acceptance, whose answer `sendSync` returns instead.
+ */
+export interface SendResult {
+  /** Quote this when polling the request's receipts. */
+  requestId: string | null;
+  /** How many targets the relay queued the request for. */
+  targets: number | null;
+  /** The targets it declined instead, empty when it refused none. */
+  refusedTargets: RefusedTarget[];
 }

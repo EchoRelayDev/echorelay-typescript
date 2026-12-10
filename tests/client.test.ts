@@ -8,13 +8,28 @@ function jsonResponse(status: number, body: unknown, headers: Record<string, str
   });
 }
 
+const REQUEST_ID = "11111111-1111-1111-1111-111111111111";
+
+/** The 202 body the relay answers a send() with. */
+function queuedResponse(body: Record<string, unknown> = {}): Response {
+  return jsonResponse(202, {
+    status: "queued",
+    tenant: "t-1",
+    line: "v1",
+    endpoint: "/notify",
+    targets: 2,
+    requestId: REQUEST_ID,
+    ...body,
+  });
+}
+
 describe("EchoRelay", () => {
   it("requires apiKey and baseUrl", () => {
     expect(() => new EchoRelay({ apiKey: "", baseUrl: "https://t.echorelay.cloud" })).toThrow();
     expect(() => new EchoRelay({ apiKey: "k", baseUrl: "" })).toThrow();
   });
 
-  it("send() posts JSON with the auth header and resolves on 202", async () => {
+  it("send() posts JSON with the auth header and returns the accepted request's id and target count", async () => {
     const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
       expect(url).toBe("https://t.echorelay.cloud/v1/notify");
       expect(init.method).toBe("POST");
@@ -22,7 +37,7 @@ describe("EchoRelay", () => {
       expect(headers.get("authorization")).toBe("Bearer secret-key");
       expect(headers.get("content-type")).toBe("application/json");
       expect(init.body).toBe(JSON.stringify({ hello: "world" }));
-      return jsonResponse(202, { status: "queued" });
+      return queuedResponse();
     });
 
     const relay = new EchoRelay({
@@ -31,8 +46,113 @@ describe("EchoRelay", () => {
       fetch: fetchMock as unknown as typeof fetch,
     });
 
-    await expect(relay.send("v1", "/notify", { body: { hello: "world" } })).resolves.toBeUndefined();
+    const result = await relay.send("v1", "/notify", { body: { hello: "world" } });
+    expect(result.requestId).toBe(REQUEST_ID);
+    expect(result.targets).toBe(2);
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("send() returns the refused targets the relay named", async () => {
+    const fetchMock = vi.fn(async () =>
+      queuedResponse({
+        refusedTargets: [
+          { name: "primary", reason: "blocked_url" },
+          { name: "fallback", reason: "no_credentials" },
+        ],
+      })
+    );
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", { body: {} });
+    expect(result.refusedTargets).toEqual([
+      { name: "primary", reason: "blocked_url" },
+      { name: "fallback", reason: "no_credentials" },
+    ]);
+  });
+
+  it("send() returns an empty refused-targets list when the body carries none", async () => {
+    const fetchMock = vi.fn(async () => queuedResponse());
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", { body: {} });
+    expect(result.refusedTargets).toEqual([]);
+  });
+
+  it("send() resolves with a null result when the endpoint answers 204 instead of the relay", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", { body: {} });
+    expect(result).toEqual({ requestId: null, targets: null, refusedTargets: [] });
+  });
+
+  it("send() resolves with a null result when the endpoint answers 200 with its own body", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(200, { ok: true }));
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", { body: {} });
+    expect(result).toEqual({ requestId: null, targets: null, refusedTargets: [] });
+  });
+
+  it("send() ignores a synchronous target's non-202 lookalike acceptance", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(200, { status: "queued", requestId: "abc", targets: 3 }));
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", { body: {} });
+    expect(result).toEqual({ requestId: null, targets: null, refusedTargets: [] });
+  });
+
+  it("send() resolves with a null result when a 202 body is not JSON", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response("<html>accepted</html>", { status: 202, headers: { "content-type": "text/html" } })
+    );
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", {});
+    expect(result).toEqual({ requestId: null, targets: null, refusedTargets: [] });
+  });
+
+  it("send() resolves with a null result when a 202 body is JSON without the queued shape", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(202, { status: "queued", targets: 1 }));
+
+    const relay = new EchoRelay({
+      apiKey: "k",
+      baseUrl: "https://t.echorelay.cloud",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await relay.send("v1", "/notify", {});
+    expect(result).toEqual({ requestId: null, targets: null, refusedTargets: [] });
   });
 
   it("sendSync() returns the forwarded target's status, headers, and parsed body", async () => {
@@ -121,7 +241,7 @@ describe("EchoRelay", () => {
       const headers = new Headers(init.headers);
       expect(headers.get("content-type")).toBeNull();
       expect(init.body).toBeUndefined();
-      return jsonResponse(202, { status: "queued" });
+      return queuedResponse();
     });
     const relay = new EchoRelay({
       apiKey: "k",
@@ -137,7 +257,7 @@ describe("EchoRelay", () => {
       const headers = new Headers(init.headers);
       expect(headers.get("content-type")).toBe("application/vnd.api+json");
       expect(headers.get("x-trace")).toBe("t-1");
-      return jsonResponse(202, { status: "queued" });
+      return queuedResponse();
     });
     const relay = new EchoRelay({
       apiKey: "k",

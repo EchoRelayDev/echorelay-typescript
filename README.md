@@ -37,12 +37,17 @@ vs. `er_test_…`); the client has no separate flag that changes it.
 ### 1. Send a request
 
 ```ts
-await relay.send("v1", "/notify", { body: { message: "order shipped" } });
+const { requestId, targets, refusedTargets } = await relay.send("v1", "/notify", {
+  body: { message: "order shipped" },
+});
+console.log(requestId, targets, refusedTargets);
 ```
 
-Resolves once the relay accepts the call. Whether that means "queued for later
-delivery" or "delivered and answered" depends on how you configured the `/notify`
-endpoint's target in the panel — the SDK call is the same either way.
+Resolves once the relay accepts the call, with the `requestId` you poll the
+request's receipts by, the number of `targets` it was queued for, and any
+`refusedTargets` — each `{ name, reason }`, and empty when it refused none.
+`requestId` and `targets` are set when the relay queued the request, and `null`
+when the endpoint answered synchronously — use `sendSync` to read that answer.
 
 ### 2. Send a request and read the target's reply
 

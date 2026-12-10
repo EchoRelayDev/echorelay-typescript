@@ -1,5 +1,5 @@
 import { EchoRelayError, errorFromResponse } from "./errors.js";
-import type { EchoRelayConfig, RequestOptions, SyncResult } from "./types.js";
+import type { EchoRelayConfig, RefusedTarget, RequestOptions, SendResult, SyncResult } from "./types.js";
 
 /**
  * Thin client for an EchoRelay project's data path
@@ -8,8 +8,9 @@ import type { EchoRelayConfig, RequestOptions, SyncResult } from "./types.js";
  * `send` and `sendSync` issue the identical HTTP call — method, headers, and
  * body are the same either way. What comes back (an immediate 202, or the
  * target's own forwarded response) is decided by how the endpoint's target
- * is configured server-side, not by which method you call; `sendSync`
- * additionally parses and returns that response instead of discarding it.
+ * is configured server-side, not by which method you call; `send` returns the
+ * relay's acceptance — the request's id and what it was queued for — while
+ * `sendSync` additionally parses and returns the target's own response.
  *
  * The API key travels as `Authorization: Bearer {apiKey}` on every call.
  */
@@ -17,23 +18,25 @@ export class EchoRelay {
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  /** Stored as given; carries no wire effect — see `EchoRelayConfig.testMode`. */
-  readonly testMode: boolean;
 
   constructor(config: EchoRelayConfig) {
     if (!config.apiKey) throw new Error("EchoRelay: apiKey is required");
     if (!config.baseUrl) throw new Error("EchoRelay: baseUrl is required");
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
-    this.testMode = config.testMode ?? false;
     this.fetchImpl = config.fetch ?? fetch;
   }
 
-  /** Fire a request; resolves once the relay accepts it, discarding the response body. */
-  async send(line: string, endpoint: string, options: RequestOptions = {}): Promise<void> {
-    await this.dispatch(line, endpoint, options, async (response) => {
-      // An undrained body holds its connection open until the runtime collects it.
-      await response.body?.cancel();
+  /**
+   * Fire a request; resolves once the relay accepts it, with the request's id,
+   * the number of targets it was queued for, and any target it refused. Those
+   * are null and empty when the endpoint answered synchronously instead of
+   * queueing — that answer is `sendSync`'s to return.
+   */
+  async send(line: string, endpoint: string, options: RequestOptions = {}): Promise<SendResult> {
+    return this.dispatch(line, endpoint, options, async (response) => {
+      const text = await response.text();
+      return sendResultFrom(response.status, text);
     });
   }
 
@@ -59,7 +62,8 @@ export class EchoRelay {
 
   /**
    * Builds and fires the request, then hands the response to `consume` —
-   * `send` drains it, `sendSync` parses it — before the deadline is lifted.
+   * `send` reads the relay's acceptance out of it, `sendSync` parses the
+   * target's reply — before the deadline is lifted.
    * The abort timer used to clear as soon as `fetch` resolved with a
    * `Response`, which is only once headers arrive; a target that stalled
    * while streaming the body back was then unbounded, because nothing was
@@ -120,4 +124,60 @@ export class EchoRelay {
       if (timer) clearTimeout(timer);
     }
   }
+}
+
+/** The status the relay answers its own acceptance with, as opposed to a target's forwarded one. */
+const ACCEPTED_STATUS = 202;
+
+/**
+ * Reads the relay's 202 body, the only place a request's id comes from.
+ *
+ * `send` and `sendSync` make the same call, so an endpoint whose target answers
+ * inline comes back 2xx as well — with the target's own status and body, which
+ * carry no request id. That request was delivered and billed; raising here would
+ * have a caller retry and deliver it twice, so anything that is not the relay's
+ * own acceptance resolves with a null request id and target count instead. It is
+ * the acceptance only when the status is 202 and the body is the documented JSON
+ * object, so a target echoing a lookalike body under another 2xx is not mistaken
+ * for one.
+ */
+function sendResultFrom(status: number, text: string): SendResult {
+  const body = parseJsonObject(text);
+  if (status !== ACCEPTED_STATUS || body === undefined) return unacceptedResult();
+
+  const { status: relayStatus, requestId, targets } = body;
+  if (relayStatus !== "queued" || typeof requestId !== "string") return unacceptedResult();
+  if (typeof targets !== "number" || !Number.isInteger(targets)) return unacceptedResult();
+
+  // `refusedTargets` is absent when the relay refused none, and `targets` is
+  // the count it queued for — read as sent rather than derived from the list,
+  // which is shorter by exactly the refusals.
+  return { requestId, targets, refusedTargets: refusedTargetsFrom(body["refusedTargets"]) };
+}
+
+/** A 2xx that is not the relay's acceptance: delivered, but nothing to poll by. */
+function unacceptedResult(): SendResult {
+  return { requestId: null, targets: null, refusedTargets: [] };
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  return parsed as Record<string, unknown>;
+}
+
+function refusedTargetsFrom(value: unknown): RefusedTarget[] {
+  if (!Array.isArray(value)) return [];
+  const refused: RefusedTarget[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const { name, reason } = entry as { name?: unknown; reason?: unknown };
+    if (typeof name === "string" && typeof reason === "string") refused.push({ name, reason });
+  }
+  return refused;
 }
